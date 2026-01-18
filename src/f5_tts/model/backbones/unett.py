@@ -28,6 +28,7 @@ from f5_tts.model.modules import (
     get_pos_embed_indices,
     precompute_freqs_cis,
 )
+from f5_tts.model.hallucination import apply_hallucination
 
 
 # Text embedding
@@ -225,6 +226,10 @@ class UNetT(nn.Module):
         drop_text: bool = False,  # cfg for text
         cfg_infer: bool = False,  # cfg inference, pack cond & uncond forward
         cache: bool = False,
+        hallucination=None,
+        cond_mask: bool["b n 1"] | None = None,
+        trace_collector=None,
+        trace_ctx: dict | None = None,
     ):
         batch, seq_len = x.shape[0], x.shape[1]
         if time.ndim == 0:
@@ -251,6 +256,19 @@ class UNetT(nn.Module):
         # flat unet transformer
         skip_connect_type = self.skip_connect_type
         skips = []
+        step_idx = None
+        time_value = None
+        cfg_trace = False
+        batch_size = batch
+        if trace_ctx is not None:
+            step_idx = trace_ctx.get("step_idx")
+            time_value = trace_ctx.get("time")
+            cfg_trace = trace_ctx.get("cfg_infer", False)
+            batch_size = trace_ctx.get("batch_size", batch)
+
+        apply_pre = hallucination is not None and getattr(hallucination, "apply_at", "post") in ("pre", "both")
+        apply_post = hallucination is not None and getattr(hallucination, "apply_at", "post") in ("post", "both")
+
         for idx, (maybe_skip_proj, attn_norm, attn, ff_norm, ff) in enumerate(self.layers):
             layer = idx + 1
 
@@ -269,9 +287,39 @@ class UNetT(nn.Module):
                 elif skip_connect_type == "add":
                     x = x + skip
 
+            x_body = x[:, 1:, :]
+            if apply_pre:
+                x_body = apply_hallucination(x_body, hallucination, idx, cond_mask)
+            if trace_collector is not None and step_idx is not None and trace_collector.should_record_step(step_idx):
+                trace_collector.maybe_record_block(
+                    x=x_body,
+                    step_idx=step_idx,
+                    block_idx=idx,
+                    time_value=float(time_value) if time_value is not None else 0.0,
+                    kind="pre",
+                    cfg_infer=cfg_trace,
+                    batch_size=batch_size,
+                )
+            x = torch.cat([x[:, :1, :], x_body], dim=1)
+
             # attention and feedforward blocks
             x = attn(attn_norm(x), rope=rope, mask=mask) + x
             x = ff(ff_norm(x)) + x
+
+            x_body = x[:, 1:, :]
+            if apply_post:
+                x_body = apply_hallucination(x_body, hallucination, idx, cond_mask)
+                x = torch.cat([x[:, :1, :], x_body], dim=1)
+            if trace_collector is not None and step_idx is not None and trace_collector.should_record_step(step_idx):
+                trace_collector.maybe_record_block(
+                    x=x_body,
+                    step_idx=step_idx,
+                    block_idx=idx,
+                    time_value=float(time_value) if time_value is not None else 0.0,
+                    kind="post",
+                    cfg_infer=cfg_trace,
+                    batch_size=batch_size,
+                )
 
         assert len(skips) == 0
 

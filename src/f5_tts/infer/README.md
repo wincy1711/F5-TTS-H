@@ -129,6 +129,17 @@ ref_text = ""
 ```
 You should mark the voice with `[main]` `[town]` `[country]` whenever you want to change voice, refer to `src/f5_tts/infer/examples/multi/story.txt`.
 
+## Hallucination Dynamics Visualization
+
+The command `f5-tts_hallucination-viz` runs `python src/f5_tts/infer/hallucination_viz.py` and captures ODE trajectories,
+latent projections (UMAP/PCA/t-SNE), and time-resolved plots for hallucination analysis.
+
+```bash
+f5-tts_hallucination-viz --write_html --write_gif
+```
+
+See `HALLUCINATION_DYNAMICS.md` for detailed usage, configuration, and interpretation notes.
+
 ## API Usage
 
 ```python

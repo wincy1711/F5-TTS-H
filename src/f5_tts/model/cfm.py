@@ -29,6 +29,8 @@ from f5_tts.model.utils import (
     list_str_to_tensor,
     mask_from_frac_lengths,
 )
+from f5_tts.model.hallucination import apply_conditioning_dropout
+from f5_tts.model.trace import TraceCollector, TraceConfig
 
 
 class CFM(nn.Module):
@@ -99,6 +101,9 @@ class CFM(nn.Module):
         duplicate_test=False,
         t_inter=0.1,
         edit_mask=None,
+        trace_config: TraceConfig | None = None,
+        hallucination_config=None,
+        return_trace: bool = False,
     ):
         self.eval()
         # raw wave
@@ -147,6 +152,7 @@ class CFM(nn.Module):
             cond = torch.zeros_like(cond)
 
         cond_mask = F.pad(cond_mask, (0, max_duration - cond_mask.shape[-1]), value=False)
+        cond_mask = apply_conditioning_dropout(cond_mask, hallucination_config)
         cond_mask = cond_mask.unsqueeze(-1)
         step_cond = torch.where(
             cond_mask, cond, torch.zeros_like(cond)
@@ -159,11 +165,30 @@ class CFM(nn.Module):
 
         # neural ode
 
+        trace_collector = None
+        if trace_config is not None:
+            trace_collector = TraceCollector(trace_config)
+            trace_collector.prepare(max_duration, cond_mask, device=self.device)
+
+        if cfg_strength < 1e-5:
+            cond_mask_for_transformer = cond_mask
+        else:
+            cond_mask_for_transformer = torch.cat((cond_mask, cond_mask), dim=0)
+
         def fn(t, x):
             # at each step, conditioning is fixed
             # step_cond = torch.where(cond_mask, cond, torch.zeros_like(cond))
 
             # predict flow (cond)
+            trace_ctx = None
+            if trace_collector is not None:
+                step_idx = int(torch.argmin((t - t_values).abs()).item())
+                trace_ctx = {
+                    "step_idx": step_idx,
+                    "time": t,
+                    "cfg_infer": cfg_strength >= 1e-5,
+                    "batch_size": batch,
+                }
             if cfg_strength < 1e-5:
                 pred = self.transformer(
                     x=x,
@@ -174,6 +199,10 @@ class CFM(nn.Module):
                     drop_audio_cond=False,
                     drop_text=False,
                     cache=True,
+                    hallucination=hallucination_config,
+                    cond_mask=cond_mask_for_transformer,
+                    trace_collector=trace_collector,
+                    trace_ctx=trace_ctx,
                 )
                 return pred
 
@@ -186,6 +215,10 @@ class CFM(nn.Module):
                 mask=mask,
                 cfg_infer=True,
                 cache=True,
+                hallucination=hallucination_config,
+                cond_mask=cond_mask_for_transformer,
+                trace_collector=trace_collector,
+                trace_ctx=trace_ctx,
             )
             pred, null_pred = torch.chunk(pred_cfg, 2, dim=0)
             return pred + (pred - null_pred) * cfg_strength
@@ -215,6 +248,7 @@ class CFM(nn.Module):
         if sway_sampling_coef is not None:
             t = t + sway_sampling_coef * (torch.cos(torch.pi / 2 * t) - 1 + t)
 
+        t_values = t.detach()
         trajectory = odeint(fn, y0, t, **self.odeint_kwargs)
         self.transformer.clear_cache()
 
@@ -226,6 +260,12 @@ class CFM(nn.Module):
             out = out.permute(0, 2, 1)
             out = vocoder(out)
 
+        trace_data = None
+        if trace_collector is not None:
+            trace_data = trace_collector.finalize(trajectory, t, cond_mask)
+
+        if return_trace:
+            return out, trajectory, trace_data
         return out, trajectory
 
     def forward(

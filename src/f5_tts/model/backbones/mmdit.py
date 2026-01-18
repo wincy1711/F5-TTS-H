@@ -22,6 +22,7 @@ from f5_tts.model.modules import (
     get_pos_embed_indices,
     precompute_freqs_cis,
 )
+from f5_tts.model.hallucination import apply_hallucination
 
 
 # text embedding
@@ -180,6 +181,10 @@ class MMDiT(nn.Module):
         drop_text: bool = False,  # cfg for text
         cfg_infer: bool = False,  # cfg inference, pack cond & uncond forward
         cache: bool = False,
+        hallucination=None,
+        cond_mask: bool["b n 1"] | None = None,
+        trace_collector=None,
+        trace_ctx: dict | None = None,
     ):
         batch = x.shape[0]
         if time.ndim == 0:
@@ -204,8 +209,45 @@ class MMDiT(nn.Module):
         rope_audio = self.rotary_embed.forward_from_seq_len(seq_len)
         rope_text = self.rotary_embed.forward_from_seq_len(text_len)
 
-        for block in self.transformer_blocks:
+        step_idx = None
+        time_value = None
+        cfg_trace = False
+        batch_size = batch
+        if trace_ctx is not None:
+            step_idx = trace_ctx.get("step_idx")
+            time_value = trace_ctx.get("time")
+            cfg_trace = trace_ctx.get("cfg_infer", False)
+            batch_size = trace_ctx.get("batch_size", batch)
+
+        apply_pre = hallucination is not None and getattr(hallucination, "apply_at", "post") in ("pre", "both")
+        apply_post = hallucination is not None and getattr(hallucination, "apply_at", "post") in ("post", "both")
+
+        for block_idx, block in enumerate(self.transformer_blocks):
+            if apply_pre:
+                x = apply_hallucination(x, hallucination, block_idx, cond_mask)
+            if trace_collector is not None and step_idx is not None and trace_collector.should_record_step(step_idx):
+                trace_collector.maybe_record_block(
+                    x=x,
+                    step_idx=step_idx,
+                    block_idx=block_idx,
+                    time_value=float(time_value) if time_value is not None else 0.0,
+                    kind="pre",
+                    cfg_infer=cfg_trace,
+                    batch_size=batch_size,
+                )
             c, x = block(x, c, t, mask=mask, rope=rope_audio, c_rope=rope_text)
+            if apply_post:
+                x = apply_hallucination(x, hallucination, block_idx, cond_mask)
+            if trace_collector is not None and step_idx is not None and trace_collector.should_record_step(step_idx):
+                trace_collector.maybe_record_block(
+                    x=x,
+                    step_idx=step_idx,
+                    block_idx=block_idx,
+                    time_value=float(time_value) if time_value is not None else 0.0,
+                    kind="post",
+                    cfg_infer=cfg_trace,
+                    batch_size=batch_size,
+                )
 
         x = self.norm_out(x, t)
         output = self.proj_out(x)

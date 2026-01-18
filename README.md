@@ -195,6 +195,16 @@ f5-tts_infer-cli -c custom.toml
 f5-tts_infer-cli -c src/f5_tts/infer/examples/multi/story.toml
 ```
 
+### 3. Hallucination Dynamics Visualization
+
+Use the hallucination dynamics visualizer to trace ODE trajectories, project latents, and export interactive plots for mechanistic analysis:
+
+```bash
+f5-tts_hallucination-viz --write_html --write_gif
+```
+
+See `HALLUCINATION_DYNAMICS.md` for details and research notes.
+
 
 ## Training
 

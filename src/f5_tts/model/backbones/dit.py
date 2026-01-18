@@ -24,6 +24,7 @@ from f5_tts.model.modules import (
     TimestepEmbedding,
     precompute_freqs_cis,
 )
+from f5_tts.model.hallucination import apply_hallucination
 
 
 # Text embedding
@@ -286,6 +287,10 @@ class DiT(nn.Module):
         drop_text: bool = False,  # cfg for text
         cfg_infer: bool = False,  # cfg inference, pack cond & uncond forward
         cache: bool = False,
+        hallucination=None,
+        cond_mask: bool["b n 1"] | None = None,
+        trace_collector=None,
+        trace_ctx: dict | None = None,
     ):
         batch, seq_len = x.shape[0], x.shape[1]
         if time.ndim == 0:
@@ -313,12 +318,49 @@ class DiT(nn.Module):
         if self.long_skip_connection is not None:
             residual = x
 
-        for block in self.transformer_blocks:
+        step_idx = None
+        time_value = None
+        cfg_trace = False
+        batch_size = batch
+        if trace_ctx is not None:
+            step_idx = trace_ctx.get("step_idx")
+            time_value = trace_ctx.get("time")
+            cfg_trace = trace_ctx.get("cfg_infer", False)
+            batch_size = trace_ctx.get("batch_size", batch)
+
+        apply_pre = hallucination is not None and getattr(hallucination, "apply_at", "post") in ("pre", "both")
+        apply_post = hallucination is not None and getattr(hallucination, "apply_at", "post") in ("post", "both")
+
+        for block_idx, block in enumerate(self.transformer_blocks):
+            if apply_pre:
+                x = apply_hallucination(x, hallucination, block_idx, cond_mask)
+            if trace_collector is not None and step_idx is not None and trace_collector.should_record_step(step_idx):
+                trace_collector.maybe_record_block(
+                    x=x,
+                    step_idx=step_idx,
+                    block_idx=block_idx,
+                    time_value=float(time_value) if time_value is not None else 0.0,
+                    kind="pre",
+                    cfg_infer=cfg_trace,
+                    batch_size=batch_size,
+                )
             if self.checkpoint_activations:
                 # https://pytorch.org/docs/stable/checkpoint.html#torch.utils.checkpoint.checkpoint
                 x = torch.utils.checkpoint.checkpoint(self.ckpt_wrapper(block), x, t, mask, rope, use_reentrant=False)
             else:
                 x = block(x, t, mask=mask, rope=rope)
+            if apply_post:
+                x = apply_hallucination(x, hallucination, block_idx, cond_mask)
+            if trace_collector is not None and step_idx is not None and trace_collector.should_record_step(step_idx):
+                trace_collector.maybe_record_block(
+                    x=x,
+                    step_idx=step_idx,
+                    block_idx=block_idx,
+                    time_value=float(time_value) if time_value is not None else 0.0,
+                    kind="post",
+                    cfg_infer=cfg_trace,
+                    batch_size=batch_size,
+                )
 
         if self.long_skip_connection is not None:
             x = self.long_skip_connection(torch.cat((x, residual), dim=-1))
